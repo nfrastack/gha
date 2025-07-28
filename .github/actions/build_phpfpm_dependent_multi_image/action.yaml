@@ -1,0 +1,167 @@
+name: "Docker Login"
+description: "Logs into DockerHub and GitHub Container Registry"
+inputs:
+  docker_username:
+    description: "DockerHub Username"
+    required: true
+  docker_password:
+    description: "DockerHub Password"
+    required: true
+  github_token:
+    description: "GitHub Token for GitHub Container Registry"
+    required: true
+
+runs:
+  using: "composite"
+  steps:
+    - name: Checkout
+      uses: actions/checkout@v5
+    - name: Download Encrypted Files
+      uses: actions/download-artifact@v4
+      with:
+        name: encrypted-artifacts
+        path: ./
+      continue-on-error: true
+    - name: Do we need to clean the repository
+      id: clean
+      shell: bash
+      run: |
+        if [ -f "cleanup.sh" ] ; then
+          chmod +x cleanup.sh
+          ./cleanup.sh
+        fi
+    - name: Set BASE_IMAGE for upstream
+      shell: bash
+      run: |
+        base_image_tag="${PHP_BASE}"
+        if [ -n "${DISTRO}" ]; then
+          base_image_tag="${base_image_tag}-${DISTRO}"
+        fi
+        if [ -n "${DISTRO_VARIANT}" ]; then
+          base_image_tag="${base_image_tag}_${DISTRO_VARIANT}"
+        fi
+        echo "BASE_IMAGE=${BASE_IMAGE}:${base_image_tag}" >> $GITHUB_ENV
+
+    - name: Determine Branch Name and Set Variables
+      id: prep
+      shell: bash
+      run: |
+        # Normalize PHP version for tags (e.g., 8.4 -> php8.4)
+        php_tag="php${PHP_BASE}"
+
+        image_tags=""
+
+        if [[ "${GITHUB_REF}" == refs/heads/* ]]; then
+          branch="${GITHUB_REF#refs/heads/}"
+          safe_branch="$(echo "${branch}" | sed 's|/|-|g')"
+
+          tags_to_emit=()
+
+          # Always prefix tags with branch for non-main/master
+          if [[ ! "${branch}" =~ ^(main|master)$ ]]; then
+            # If latest=true, emit bare branch tag
+            if [[ "${LATEST,,}" == "true" ]]; then
+              tags_to_emit+=("${GITHUB_REPOSITORY}:${safe_branch}")
+            fi
+            # If distro_latest=true, emit branch-distro tag
+            if [[ "${DISTRO_LATEST,,}" == "true" && -n "${DISTRO}" ]]; then
+              tags_to_emit+=("${GITHUB_REPOSITORY}:${safe_branch}-${DISTRO,,}")
+            fi
+            # Always emit branch-prefixed php tag
+            tags_to_emit+=("${GITHUB_REPOSITORY}:${safe_branch}-${php_tag}")
+            # If variant present, emit branch-prefixed php-distro-variant tag
+            if [[ -n "${DISTRO}" && -n "${DISTRO_VARIANT}" ]]; then
+              tags_to_emit+=("${GITHUB_REPOSITORY}:${safe_branch}-${php_tag}-${DISTRO,,}_${DISTRO_VARIANT,,}")
+            fi
+          else
+            # main/master: normal tags, no branch prefix
+            if [[ "${LATEST,,}" == "true" ]]; then
+              tags_to_emit+=("${GITHUB_REPOSITORY}:latest")
+            fi
+            if [[ "${DISTRO_LATEST,,}" == "true" && -n "${DISTRO}" ]]; then
+              tags_to_emit+=("${GITHUB_REPOSITORY}:${DISTRO,,}")
+            fi
+            tags_to_emit+=("${GITHUB_REPOSITORY}:${php_tag}")
+            if [[ -n "${DISTRO}" && -n "${DISTRO_VARIANT}" ]]; then
+              tags_to_emit+=("${GITHUB_REPOSITORY}:${php_tag}-${DISTRO,,}_${DISTRO_VARIANT,,}")
+            fi
+          fi
+
+          image_tags="$(IFS=,; echo "${tags_to_emit[*]}")"
+        fi
+
+        if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+          tag="${GITHUB_REF#refs/tags/}"
+          if [ "${TAG_VARIANTS}" = "simple" ]; then
+            # Only <tag>, <tag>-phpX.Y
+            image_tags="${GITHUB_REPOSITORY}:${tag},${GITHUB_REPOSITORY}:${tag}-${php_tag}"
+          else
+            # Add more variants if needed
+            image_tags="${GITHUB_REPOSITORY}:${tag}-${php_tag}-${DISTRO,,}_${DISTRO_VARIANT,,},${GITHUB_REPOSITORY}:${tag},${GITHUB_REPOSITORY}:${tag}-${DISTRO,,},${GITHUB_REPOSITORY}:${tag}-${php_tag}"
+          fi
+        fi
+
+        dockerhub_images=$(echo "${image_tags}" | sed "s|${GITHUB_REPOSITORY}|docker.io/${GITHUB_REPOSITORY/container-/}|g")
+        ghcr_images=$(echo "${image_tags}" | sed "s|${GITHUB_REPOSITORY}|ghcr.io/${GITHUB_REPOSITORY}|g")
+        echo "container_images=${dockerhub_images},${ghcr_images}" >> $GITHUB_OUTPUT
+    - name: Label
+      id: Label
+      shell: bash
+      run: |
+        image_name=${GITHUB_REPOSITORY/${GITHUB_REPOSITORY_OWNER}\/container-/image.}
+        if [ -f "Containerfile" ] ; then
+            sed -i \
+                    -e "/FROM .*/a LABEL ${GITHUB_REPOSITORY_OWNER}.${image_name}.git_repository=\"https://github.com/${GITHUB_REPOSITORY}\"" \
+                    -e "/FROM .*/a LABEL ${GITHUB_REPOSITORY_OWNER}.${image_name}.git_commit=\"${GITHUB_SHA}\"" \
+                    -e "/FROM .*/a LABEL ${GITHUB_REPOSITORY_OWNER}.${image_name}.git_committed_by=\"${GITHUB_ACTOR}\"" \
+                    -e "/FROM .*/a LABEL ${GITHUB_REPOSITORY_OWNER}.${image_name}.image_build_date=\"$(date +'%Y-%m-%d %H:%M:%S')\"" \
+                    -e "/FROM .*/a LABEL ${GITHUB_REPOSITORY_OWNER}.${image_name}.distro=\"${DISTRO}\"" \
+                    -e "/FROM .*/a LABEL ${GITHUB_REPOSITORY_OWNER}.${image_name}.distro_variant=\"${DISTRO_VARIANT}\"" \
+                    -e "/FROM .*/a LABEL org.opencontainers.image.source=\"https://github.com/${GITHUB_REPOSITORY}\"" \
+                  Containerfile
+
+            if [[ $GITHUB_REF == refs/tags/* ]]; then
+                sed -i "/FROM .*/a LABEL ${GITHUB_REPOSITORY_OWNER}.${image_name}.git_tag=\"${GITHUB_REF#refs/tags/v}\"" Containerfile
+            fi
+
+           if [[ $GITHUB_REF == refs/heads/* ]]; then
+                sed -i "/FROM .*/a LABEL ${GITHUB_REPOSITORY_OWNER}.${image_name}.git_branch=\"${GITHUB_REF#refs/heads/}\"" Containerfile
+            fi
+        fi
+
+    - name: Set up Docker Buildx
+      id: buildx
+      uses: docker/setup-buildx-action@v4
+
+    - name: Set up QEMU
+      uses: docker/setup-qemu-action@v3
+      with:
+        platforms: ${{ inputs.platforms }}
+
+    - name: Login to DockerHub
+      if: github.event_name != 'pull_request'
+      uses: docker/login-action@v4
+      with:
+        username: ${{ inputs.DOCKER_USERNAME }}
+        password: ${{ inputs.DOCKER_PASSWORD }}
+
+    - name: Login to GitHub Container Registry
+      if: github.event_name != 'pull_request'
+      uses: docker/login-action@v4
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ inputs.GITHUB_TOKEN }}
+
+    - name: Build and Push
+      if: github.event_name != 'pull_request'
+      uses: docker/build-push-action@v7
+      with:
+        builder: ${{ steps.buildx.outputs.name }}
+        context: .
+        file: ./Containerfile
+        platforms: ${{ env.ARCH }}
+        push: true
+        tags: ${{ steps.prep.outputs.container_images }}
+        build-args: |
+          BASE_IMAGE=${{ env.BASE_IMAGE }}

@@ -1,0 +1,925 @@
+# =============================================================================
+# Generic Container Build Workflow
+# =============================================================================
+#
+# Universal reusable workflow for building and pushing multi-arch Docker images.
+# Supports simple images and PHP-dependent images via optional php inputs.
+#
+# INPUTS REFERENCE (switches):
+#
+#   base_image        - Upstream base image registry path
+#                       e.g. "ghcr.io/nfrastack/container-base"
+#                       For PHP images, the tag is auto-computed from php_version + distro
+#
+#   distro            - Linux distribution name (e.g. "alpine", "debian")
+#   distro_variant    - Distribution version (e.g. "3.23", "trixie")
+#   image_variant     - Image variant identifier (e.g. "core", "faflopza"); core is the default
+#   tag               - Custom tag prefix (prepended to computed tags)
+#
+#   latest            - When "true", tag as "latest" on main/master pushes
+#   distro_latest     - When "true", tag with bare distro name (e.g. ":alpine")
+#
+#   php_version       - PHP version for PHP-FPM dependent images (e.g. "8.3")
+#                       When set, enables PHP-aware tag generation
+#   php_version_latest - When "true", tag with bare PHP version (e.g. ":8.3")
+#
+#   platforms         - Target architectures, comma-separated
+#                       Default: "linux/amd64,linux/arm64"
+#                       Each arch builds natively on its own runner
+#
+#   push_dockerhub    - Push to DockerHub (default: true)
+#   push_ghcr         - Push to GitHub Container Registry (default: true)
+#
+#   build_args        - Additional build-args passed to docker build (newline-separated KEY=VALUE)
+#
+#   harden            - Hardened image handling: (default: "false")
+#                       "true" (hardened content overwrites the intended tags),
+#                       "both" (normal tags plus extra "-hardened" tags).
+#                       Squashes the result to a single layer
+#
+# TAG GENERATION EXAMPLES:
+#
+#   Simple image (e.g. container-redis) on main push:
+#     latest=true, distro=alpine, distro_variant=3.23, distro_latest=true
+#     -> latest, alpine, alpine_3.23
+#
+#   Simple image on tag push (8-3.0.4):
+#     -> 8-3.0.4, 8-3.0.4-alpine_3.23, latest (if latest=true)
+#
+#   PHP image (e.g. container-wordpress) on main push:
+#     php_version=8.3, distro=alpine, distro_variant=3.23, php_version_latest=true
+#     -> php8.3-alpine_3.23, php8.3, latest (if latest=true)
+#
+#   PHP image on tag push (5.9.1):
+#     -> 5.9.1-php8.3-alpine_3.23, 5.9.1, php8.3 (if php_version_latest=true)
+#
+# VERSIONING SCHEMES:
+#   container-base:          YYYY.M.N      (e.g. 2026.4.0)
+#   container-nginx:         X.Y.Z         (e.g. 8.0.6)
+#   container-nginx-php-fpm: X.Y.Z         (e.g. 8.0.2)
+#   container-wordpress:     X.Y.Z         (e.g. 5.9.1)
+#   container-redis:         MAJOR-X.Y.Z   (e.g. 8-3.0.4)
+#
+# =============================================================================
+
+name: Generic Container Build
+
+on:
+  workflow_call:
+    inputs:
+      base_image:
+        required: false
+        type: string
+      distro:
+        required: false
+        type: string
+      distro_variant:
+        required: false
+        type: string
+      image_variant:
+        required: false
+        type: string
+      tag:
+        required: false
+        type: string
+      latest:
+        required: false
+        type: string
+        default: "true"
+      distro_latest:
+        required: false
+        type: string
+        default: "false"
+      php_version:
+        required: false
+        type: string
+      php_version_latest:
+        required: false
+        type: string
+        default: "false"
+      include_distro_tag:
+        required: false
+        type: boolean
+        default: false
+      include_variant_tag:
+        required: false
+        type: boolean
+        default: false
+      platforms:
+        required: false
+        type: string
+        default: linux/amd64,linux/arm64
+      push_dockerhub:
+        required: false
+        type: boolean
+        default: true
+      push_ghcr:
+        required: false
+        type: boolean
+        default: true
+      harden:
+        required: false
+        type: string
+        default: "false"
+        description: "Hardened image handling: 'false' (default), 'true' (overwrite tags), 'both' (normal tags plus '-hardened' tags)."
+      harden_level:
+        required: false
+        type: string
+        default: "default"
+        description: "default (apk, sh/ash links, bash locked), ultra (also removes bash and locks busybox - breaking non root apps using busybox utilities), minimal (keeps shells)."
+      build_args:
+        required: false
+        type: string
+      base_image_version:
+        required: false
+        type: string
+        description: "Pin upstream base image to a specific version (e.g. '8.0.2'). Prepended to computed tag."
+      base_image_digest:
+        required: false
+        type: string
+        description: "Pin upstream base image to a specific SHA digest (e.g. 'sha256:abc123...'). Overrides tag entirely."
+      base_image_php_prefix:
+        required: false
+        type: string
+        default: "false"
+        description: "When 'true', resolve upstream base image with 'php{version}' prefix (e.g. ghcr.io/.../container-laravel:php8.4-alpine_3.23). Default 'false' resolves bare-version tags (e.g. container-nginx-php-fpm:8.4-alpine_3.23)."
+
+jobs:
+  prepare:
+    name: "prepare (${{ inputs.php_version && format('php{0} ', inputs.php_version) || '' }}${{ inputs.distro }}${{ inputs.distro_variant && format('_{0}', inputs.distro_variant) || '' }})"
+    runs-on: ubuntu-latest
+    outputs:
+      container_tags: ${{ steps.prep.outputs.container_tags }}
+      container_tags_hardened: ${{ steps.prep.outputs.container_tags_hardened }}
+      build_args: ${{ steps.prep.outputs.build_args }}
+      harden_mode: ${{ steps.prep.outputs.harden_mode }}
+      has_arm64: ${{ steps.arch.outputs.has_arm64 }}
+      has_amd64: ${{ steps.arch.outputs.has_amd64 }}
+      staging_prefix: ${{ steps.prep.outputs.staging_prefix }}
+    env:
+      build_file: Containerfile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Download Encrypted Files
+        uses: actions/download-artifact@v8
+        with:
+          name: encrypted-artifacts
+          path: ./
+        continue-on-error: true
+
+      - name: Clean repository
+        shell: bash
+        run: |
+          if [ -f "cleanup.sh" ] ; then
+            chmod +x cleanup.sh
+            ./cleanup.sh
+          fi
+
+      - name: Determine architectures
+        id: arch
+        shell: bash
+        run: |
+          platforms="${{ inputs.platforms }}"
+          if echo "$platforms" | grep -q "arm64"; then
+            echo "has_arm64=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_arm64=false" >> $GITHUB_OUTPUT
+          fi
+          if echo "$platforms" | grep -q "amd64"; then
+            echo "has_amd64=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_amd64=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Prepare tags and build-args
+        id: prep
+        env:
+          INPUT_BASE_IMAGE: ${{ inputs.base_image }}
+          INPUT_DISTRO: ${{ inputs.distro }}
+          INPUT_DISTRO_VARIANT: ${{ inputs.distro_variant }}
+          INPUT_IMAGE_VARIANT: ${{ inputs.image_variant }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_LATEST: ${{ inputs.latest }}
+          INPUT_DISTRO_LATEST: ${{ inputs.distro_latest }}
+          INPUT_PHP_VERSION: ${{ inputs.php_version }}
+          INPUT_PHP_VERSION_LATEST: ${{ inputs.php_version_latest }}
+          INPUT_PUSH_DOCKERHUB: ${{ inputs.push_dockerhub }}
+          INPUT_PUSH_GHCR: ${{ inputs.push_ghcr }}
+          INPUT_BUILD_ARGS: ${{ inputs.build_args }}
+          INPUT_HARDEN: ${{ inputs.harden }}
+          INPUT_HARDEN_LEVEL: ${{ inputs.harden_level }}
+          INPUT_BASE_IMAGE_VERSION: ${{ inputs.base_image_version }}
+          INPUT_BASE_IMAGE_DIGEST: ${{ inputs.base_image_digest }}
+          INPUT_BASE_IMAGE_PHP_PREFIX: ${{ inputs.base_image_php_prefix }}
+        run: |
+          LATEST="${INPUT_LATEST:-true}"
+          DISTRO_LATEST="${INPUT_DISTRO_LATEST:-false}"
+          IMAGE_VARIANT="${INPUT_IMAGE_VARIANT:-}"
+          TAG="${INPUT_TAG:-}"
+          PHP_VERSION="${INPUT_PHP_VERSION:-}"
+          PHP_VERSION_LATEST="${INPUT_PHP_VERSION_LATEST:-false}"
+          BASE_IMAGE_VERSION="${INPUT_BASE_IMAGE_VERSION:-}"
+
+          if [ -n "$INPUT_BASE_IMAGE" ]; then
+            base_image_tag=""
+            if [ -n "$PHP_VERSION" ]; then
+              if [ "${INPUT_BASE_IMAGE_PHP_PREFIX,,}" = "true" ]; then
+                base_image_tag="php${PHP_VERSION}"
+              else
+                base_image_tag="${PHP_VERSION}"
+              fi
+              if [ -n "$BASE_IMAGE_VERSION" ]; then
+                base_image_tag="${base_image_tag}-${BASE_IMAGE_VERSION}"
+              fi
+              if [ -n "$INPUT_DISTRO" ]; then
+                base_image_tag="${base_image_tag}-${INPUT_DISTRO}"
+              fi
+              if [ -n "$INPUT_DISTRO_VARIANT" ]; then
+                base_image_tag="${base_image_tag}_${INPUT_DISTRO_VARIANT}"
+              fi
+            else
+              if [ -n "$BASE_IMAGE_VERSION" ]; then
+                base_image_tag="${BASE_IMAGE_VERSION}"
+              fi
+              if [ -n "$TAG" ]; then
+                base_image_tag="${base_image_tag:+${base_image_tag}-}$TAG"
+              fi
+              if [ -n "$INPUT_DISTRO" ]; then
+                base_image_tag="${base_image_tag:+${base_image_tag}-}${INPUT_DISTRO}"
+              fi
+              if [ -n "$INPUT_DISTRO_VARIANT" ]; then
+                base_image_tag="${base_image_tag}_${INPUT_DISTRO_VARIANT}"
+              fi
+              if [ -n "$IMAGE_VARIANT" ]; then
+                base_image_tag="${base_image_tag}_${IMAGE_VARIANT}"
+              fi
+            fi
+            if [ -n "${INPUT_BASE_IMAGE_DIGEST:-}" ]; then
+              COMPUTED_BASE_IMAGE="${INPUT_BASE_IMAGE}@${INPUT_BASE_IMAGE_DIGEST}"
+            else
+              COMPUTED_BASE_IMAGE="${INPUT_BASE_IMAGE}:${base_image_tag}"
+            fi
+          fi
+
+          staging_prefix="${GITHUB_SHA:0:12}"
+          if [ -n "$PHP_VERSION" ]; then
+            staging_prefix="${staging_prefix}-${PHP_VERSION}"
+          fi
+          if [ -n "$INPUT_DISTRO" ]; then
+            staging_prefix="${staging_prefix}-${INPUT_DISTRO,,}"
+          fi
+          if [ -n "$INPUT_DISTRO_VARIANT" ]; then
+            staging_prefix="${staging_prefix}-${INPUT_DISTRO_VARIANT,,}"
+          fi
+          if [ -n "$IMAGE_VARIANT" ]; then
+            staging_prefix="${staging_prefix}-${IMAGE_VARIANT,,}"
+          fi
+          echo "staging_prefix=${staging_prefix}" >> $GITHUB_OUTPUT
+
+          branch_name=""
+          if [[ "${GITHUB_REF}" == refs/heads/* ]]; then
+            branch_name="${GITHUB_REF#refs/heads/}"
+          fi
+
+          base_tag=""
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            base_tag="$(echo ${GITHUB_REF} | sed 's|refs/tags/||g')"
+          fi
+
+          tag_list=()
+
+          if [ -n "$PHP_VERSION" ]; then
+            php_tag="php${PHP_VERSION}"
+
+            if [[ -n "$branch_name" && ! "$branch_name" =~ ^(main|master)$ ]]; then
+              safe_branch="$(echo "${branch_name}" | sed 's|/|-|g')"
+              if [[ "${LATEST,,}" == "true" ]]; then
+                tag_list+=("${safe_branch}")
+              fi
+              if [[ "${DISTRO_LATEST,,}" == "true" && -n "$INPUT_DISTRO" ]]; then
+                tag_list+=("${safe_branch}-${INPUT_DISTRO,,}")
+              fi
+              tag_list+=("${safe_branch}-${php_tag}")
+              if [[ -n "$INPUT_DISTRO" && -n "$INPUT_DISTRO_VARIANT" ]]; then
+                tag_list+=("${safe_branch}-${php_tag}-${INPUT_DISTRO,,}_${INPUT_DISTRO_VARIANT,,}")
+              fi
+            elif [[ "$branch_name" =~ ^(main|master)$ ]]; then
+              if [[ "${LATEST,,}" == "true" ]]; then
+                tag_list+=("latest")
+              fi
+              if [[ "${DISTRO_LATEST,,}" == "true" && -n "$INPUT_DISTRO" ]]; then
+                tag_list+=("${INPUT_DISTRO,,}")
+              fi
+              if [[ "${PHP_VERSION_LATEST,,}" == "true" ]]; then
+                tag_list+=("${php_tag}")
+              fi
+              if [[ -n "$INPUT_DISTRO" && -n "$INPUT_DISTRO_VARIANT" ]]; then
+                tag_list+=("${php_tag}-${INPUT_DISTRO,,}_${INPUT_DISTRO_VARIANT,,}")
+              fi
+            fi
+
+            if [[ -n "$base_tag" ]]; then
+              tag_list+=("${base_tag}")
+              tag_list+=("${base_tag}-${php_tag}")
+              if [[ -n "$INPUT_DISTRO" && -n "$INPUT_DISTRO_VARIANT" ]]; then
+                tag_list+=("${base_tag}-${php_tag}-${INPUT_DISTRO,,}_${INPUT_DISTRO_VARIANT,,}")
+              fi
+              if [[ -n "$INPUT_DISTRO" ]]; then
+                tag_list+=("${base_tag}-${INPUT_DISTRO,,}")
+              fi
+              if [[ "${PHP_VERSION_LATEST,,}" == "true" ]]; then
+                tag_list+=("${php_tag}")
+              fi
+              if [[ "${LATEST,,}" == "true" ]]; then
+                tag_list+=("latest")
+              fi
+            fi
+          else
+            if [[ -n "$branch_name" && ! "$branch_name" =~ ^(main|master)$ ]]; then
+              tag_list+=("${branch_name}")
+              if [[ "$DISTRO_LATEST" == "true" && -n "$INPUT_DISTRO" ]]; then
+                tag_list+=("${branch_name}-${INPUT_DISTRO}")
+              fi
+              if [[ -n "$INPUT_DISTRO" && -n "$INPUT_DISTRO_VARIANT" && -n "$IMAGE_VARIANT" ]]; then
+                tag_list+=("${branch_name}-${INPUT_DISTRO}_${INPUT_DISTRO_VARIANT}_${IMAGE_VARIANT}")
+              elif [[ -n "$INPUT_DISTRO" && -n "$INPUT_DISTRO_VARIANT" ]]; then
+                tag_list+=("${branch_name}-${INPUT_DISTRO}_${INPUT_DISTRO_VARIANT}")
+              fi
+            fi
+
+            if [[ "$branch_name" =~ ^(main|master)$ ]]; then
+              if [[ "${LATEST,,}" == "true" ]]; then
+                tag_list+=("latest")
+              fi
+              if [[ "${DISTRO_LATEST,,}" == "true" && -n "$INPUT_DISTRO" ]]; then
+                tag_list+=("${INPUT_DISTRO}")
+              fi
+              if [[ -n "$INPUT_DISTRO" && -n "$INPUT_DISTRO_VARIANT" ]]; then
+                tag_list+=("${INPUT_DISTRO}_${INPUT_DISTRO_VARIANT}")
+              fi
+            fi
+
+            if [[ -n "${base_tag}" ]]; then
+              tag_list+=("${base_tag}")
+              if [[ "${LATEST,,}" == "true" ]]; then
+                tag_list+=("latest")
+              fi
+              if [[ "${DISTRO_LATEST,,}" == "true" && -n "${INPUT_DISTRO}" ]]; then
+                tag_list+=("${base_tag}-${INPUT_DISTRO}")
+              fi
+              if [[ -n "$INPUT_DISTRO" && -n "$INPUT_DISTRO_VARIANT" && -n "$IMAGE_VARIANT" ]]; then
+                tag_list+=("${base_tag}-${INPUT_DISTRO}_${INPUT_DISTRO_VARIANT}_${IMAGE_VARIANT}")
+              elif [[ -n "$INPUT_DISTRO" && -n "$INPUT_DISTRO_VARIANT" ]]; then
+                tag_list+=("${base_tag}-${INPUT_DISTRO}_${INPUT_DISTRO_VARIANT}")
+              fi
+            fi
+          fi
+
+          declare -A seen
+          unique_tags=()
+          for t in "${tag_list[@]}"; do
+            if [[ ! "$t" =~ ^[-_] && -z "${seen[$t]:-}" ]]; then
+              seen[$t]=1
+              unique_tags+=("$t")
+            fi
+          done
+
+          all_tags=""
+          for t in "${unique_tags[@]}"; do
+            all_tags+="${GITHUB_REPOSITORY}:$t,"
+          done
+          all_tags="${all_tags%,}"
+
+          dockerhub_tags=""
+          ghcr_tags=""
+          if [ "${INPUT_PUSH_DOCKERHUB,,}" = "true" ] ; then
+            dockerhub_tags=$(echo "$all_tags" | sed "s|${GITHUB_REPOSITORY}|docker.io/${GITHUB_REPOSITORY/container-/}|g")
+          fi
+          if [ "${INPUT_PUSH_GHCR,,}" = "true" ] ; then
+            ghcr_tags=$(echo "$all_tags" | sed "s|${GITHUB_REPOSITORY}|ghcr.io/${GITHUB_REPOSITORY}|g")
+          fi
+
+          final_tags="$dockerhub_tags,$ghcr_tags"
+          final_tags=$(echo "$final_tags" | sed 's/^,*//;s/,,*/,/g;s/,$//')
+
+          echo "container_tags=$final_tags" >> $GITHUB_OUTPUT
+
+          build_args=""
+          if [ -n "${COMPUTED_BASE_IMAGE:-}" ]; then
+            build_args="BASE_IMAGE=${COMPUTED_BASE_IMAGE}"
+          fi
+          if [ -n "${INPUT_BUILD_ARGS}" ]; then
+            build_args="${build_args}${build_args:+$'\n'}${INPUT_BUILD_ARGS}"
+          fi
+          if [ -n "${GITHUB_SHA:-}" ]; then
+            build_args="${build_args}${build_args:+$'\n'}GIT_SHA=${GITHUB_SHA}"
+          fi
+
+          echo "build_args<<BUILDARGS_EOF" >> $GITHUB_OUTPUT
+          echo "$build_args" >> $GITHUB_OUTPUT
+          echo "BUILDARGS_EOF" >> $GITHUB_OUTPUT
+
+          HARDEN_MODE="$(echo "${INPUT_HARDEN:-false}" | tr '[:upper:]' '[:lower:]')"
+          case "${HARDEN_MODE}" in true|both) ;; *) HARDEN_MODE="off" ;; esac
+          echo "harden_mode=${HARDEN_MODE}" >> $GITHUB_OUTPUT
+
+          container_tags_hardened=""
+          if [ "${HARDEN_MODE}" = "both" ]; then
+            container_tags_hardened="$(echo "${final_tags}" | tr ',' '\n' | sed 's/$/-hardened/' | paste -sd, -)"
+          fi
+          echo "container_tags_hardened=${container_tags_hardened}" >> $GITHUB_OUTPUT
+
+      - name: Label Containerfile
+        run: |
+          image_name=${GITHUB_REPOSITORY/${GITHUB_REPOSITORY_OWNER}\/container-/image.}
+          if [ -f "${{ env.build_file }}" ] ; then
+              sed -i "/FROM .*/a LABEL nfrastack.${image_name}.git_repository=\"https://github.com/${GITHUB_REPOSITORY}\"" ${{ env.build_file }}
+              sed -i "/FROM .*/a LABEL nfrastack.${image_name}.git_commit=\"${GITHUB_SHA}\"" ${{ env.build_file }}
+              sed -i "/FROM .*/a LABEL nfrastack.${image_name}.git_committed_by=\"${GITHUB_ACTOR}\"" ${{ env.build_file }}
+              sed -i "/FROM .*/a LABEL nfrastack.${image_name}.image_build_date=\"$(date +'%Y-%m-%d %H:%M:%S')\"" ${{ env.build_file }}
+              sed -i "/FROM .*/a LABEL org.opencontainers.image.source=\"https://github.com/${GITHUB_REPOSITORY}\""  ${{ env.build_file }}
+
+              if [[ $GITHUB_REF == refs/tags/* ]]; then
+                sed -i "/FROM .*/a LABEL nfrastack.${image_name}.git_tag=\"${GITHUB_REF#refs/tags/v}\"" ${{ env.build_file }}
+              fi
+
+              if [[ $GITHUB_REF == refs/heads/* ]]; then
+                sed -i "/FROM .*/a LABEL nfrastack.${image_name}.git_branch=\"${GITHUB_REF#refs/heads/}\"" ${{ env.build_file }}
+              fi
+          fi
+
+      - name: Tar workspace
+        run: tar cf /tmp/workspace.tar .
+
+      - name: Upload workspace
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-workspace-${{ github.run_id }}-${{ inputs.php_version }}-${{ inputs.distro }}-${{ inputs.distro_variant }}-${{ inputs.image_variant }}
+          path: /tmp/workspace.tar
+          retention-days: 1
+
+  build-amd64:
+    name: "build-amd64 (${{ inputs.php_version && format('php{0} ', inputs.php_version) || '' }}${{ inputs.distro }}${{ inputs.distro_variant && format('_{0}', inputs.distro_variant) || '' }})"
+    runs-on: ubuntu-latest
+    needs: prepare
+    if: needs.prepare.outputs.has_amd64 == 'true' && github.event_name != 'pull_request'
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      hardened: ${{ steps.harden.outcome }}
+    env:
+      build_file: Containerfile
+    steps:
+      - name: Download workspace
+        uses: actions/download-artifact@v8
+        with:
+          name: build-workspace-${{ github.run_id }}-${{ inputs.php_version }}-${{ inputs.distro }}-${{ inputs.distro_variant }}-${{ inputs.image_variant }}
+
+      - name: Extract workspace
+        run: tar xf workspace.tar && rm workspace.tar
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to DockerHub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (amd64)
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./${{ env.build_file }}
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.staging_prefix }}-amd64
+          build-args: ${{ needs.prepare.outputs.build_args }}
+
+      - name: Write harden Containerfile
+        if: needs.prepare.outputs.harden_mode != 'off' && needs.prepare.outputs.harden_mode != ''
+        env:
+          INPUT_HARDEN_LEVEL: ${{ inputs.harden_level }}
+        run: |
+          case "${INPUT_HARDEN_LEVEL:-default}" in
+            ultra) HARDEN_RUN="CONTAINER_HARDEN_LOCK_BUSYBOX=true nfx container harden --rm bin/bash,bin/sh,bin/ash" ;;
+            minimal) HARDEN_RUN="nfx container harden --keep-shells" ;;
+            *) HARDEN_RUN="nfx container harden" ;;
+          esac
+          cat > Containerfile.harden <<EOF
+          ARG STAGING_IMAGE
+          FROM \${STAGING_IMAGE}
+          RUN ${HARDEN_RUN}
+          EOF
+
+      - name: Harden image (amd64)
+        id: harden
+        if: needs.prepare.outputs.harden_mode != 'off' && needs.prepare.outputs.harden_mode != ''
+        continue-on-error: true
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Containerfile.harden
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.staging_prefix }}-hardened-amd64
+          build-args: STAGING_IMAGE=ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.staging_prefix }}-amd64
+
+  build-arm64:
+    name: "build-arm64 (${{ inputs.php_version && format('php{0} ', inputs.php_version) || '' }}${{ inputs.distro }}${{ inputs.distro_variant && format('_{0}', inputs.distro_variant) || '' }})"
+    runs-on: ubuntu-24.04-arm
+    needs: prepare
+    if: needs.prepare.outputs.has_arm64 == 'true' && github.event_name != 'pull_request'
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      hardened: ${{ steps.harden.outcome }}
+    env:
+      build_file: Containerfile
+    steps:
+      - name: Download workspace
+        uses: actions/download-artifact@v8
+        with:
+          name: build-workspace-${{ github.run_id }}-${{ inputs.php_version }}-${{ inputs.distro }}-${{ inputs.distro_variant }}-${{ inputs.image_variant }}
+
+      - name: Extract workspace (restores file permissions)
+        run: tar xf workspace.tar && rm workspace.tar
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to DockerHub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (arm64)
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./${{ env.build_file }}
+          platforms: linux/arm64
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.staging_prefix }}-arm64
+          build-args: ${{ needs.prepare.outputs.build_args }}
+
+      - name: Write harden Containerfile
+        if: needs.prepare.outputs.harden_mode != 'off' && needs.prepare.outputs.harden_mode != ''
+        env:
+          INPUT_HARDEN_LEVEL: ${{ inputs.harden_level }}
+        run: |
+          case "${INPUT_HARDEN_LEVEL:-default}" in
+            ultra) HARDEN_RUN="CONTAINER_HARDEN_LOCK_BUSYBOX=true nfx container harden --rm bin/bash,bin/sh,bin/ash" ;;
+            minimal) HARDEN_RUN="nfx container harden --keep-shells" ;;
+            *) HARDEN_RUN="nfx container harden" ;;
+          esac
+          cat > Containerfile.harden <<EOF
+          ARG STAGING_IMAGE
+          FROM \${STAGING_IMAGE}
+          RUN ${HARDEN_RUN}
+          EOF
+
+      - name: Harden image (arm64)
+        id: harden
+        if: needs.prepare.outputs.harden_mode != 'off' && needs.prepare.outputs.harden_mode != ''
+        continue-on-error: true
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Containerfile.harden
+          platforms: linux/arm64
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.staging_prefix }}-hardened-arm64
+          build-args: STAGING_IMAGE=ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.staging_prefix }}-arm64
+
+  squash:
+    name: "squash hardened"
+    runs-on: ubuntu-latest
+    needs: [prepare, build-amd64, build-arm64]
+    if: always() && github.event_name != 'pull_request' && needs.prepare.outputs.harden_mode != 'off' && needs.prepare.outputs.harden_mode != ''
+    env:
+      HARDEN_MODE: ${{ needs.prepare.outputs.harden_mode }}
+      STAGING_PREFIX: ${{ needs.prepare.outputs.staging_prefix }}
+      HAS_AMD64: ${{ needs.prepare.outputs.has_amd64 }}
+      HAS_ARM64: ${{ needs.prepare.outputs.has_arm64 }}
+      AMD64_RESULT: ${{ needs.build-amd64.result }}
+      ARM64_RESULT: ${{ needs.build-arm64.result }}
+      HARDENED_AMD64: ${{ needs.build-amd64.outputs.hardened }}
+      HARDENED_ARM64: ${{ needs.build-arm64.outputs.hardened }}
+    steps:
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Fetch squash generator
+        uses: actions/checkout@v6
+        with:
+          repository: nfrastack/gha
+          ref: main
+          path: .gha
+
+      - name: Squash hardened staging images to single layers
+        run: |
+          staging_repo="ghcr.io/${GITHUB_REPOSITORY}"
+          squash_tags=""
+          if [[ "$HAS_AMD64" == "true" ]]; then
+            if [[ "$HARDENED_AMD64" == "success" ]]; then
+              squash_tags="${squash_tags} ${staging_repo}:${STAGING_PREFIX}-hardened-amd64:linux/amd64"
+            fi
+          fi
+          if [[ "$HAS_ARM64" == "true" ]]; then
+            if [[ "$HARDENED_ARM64" == "success" ]]; then
+              squash_tags="${squash_tags} ${staging_repo}:${STAGING_PREFIX}-hardened-arm64:linux/arm64"
+            fi
+          fi
+          squash_tags=$(echo "$squash_tags" | xargs)
+          if [ -z "$squash_tags" ]; then
+            echo "No hardened staging images to squash"
+            exit 0
+          fi
+          rm -rf .squash && mkdir -p .squash
+          for entry in $squash_tags; do
+            platform="${entry##*:}"
+            staging_tag="${entry%:*}"
+            echo "Squashing ${staging_tag} (${platform})"
+            docker pull "${staging_tag}" || exit 1
+            rm -rf .squash/ctx && mkdir -p .squash/ctx
+            python3 .gha/.github/scripts/squash-image.py "${staging_tag}" .squash/ctx || exit 1
+            docker buildx build --platform "${platform}" --push \
+              -f .squash/ctx/Containerfile.squash -t "${staging_tag}" .squash/ctx || exit 1
+          done
+
+  manifest:
+    name: "manifest (${{ inputs.php_version && format('php{0} ', inputs.php_version) || '' }}${{ inputs.distro }}${{ inputs.distro_variant && format('_{0}', inputs.distro_variant) || '' }})"
+    runs-on: ubuntu-latest
+    needs: [prepare, build-amd64, build-arm64, squash]
+    if: always() && github.event_name != 'pull_request' && (needs.build-amd64.result == 'success' || needs.build-arm64.result == 'success')
+    steps:
+      - name: Login to DockerHub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Create and push manifests
+        env:
+          CONTAINER_TAGS: ${{ needs.prepare.outputs.container_tags }}
+          CONTAINER_TAGS_HARDENED: ${{ needs.prepare.outputs.container_tags_hardened }}
+          STAGING_PREFIX: ${{ needs.prepare.outputs.staging_prefix }}
+          HAS_AMD64: ${{ needs.prepare.outputs.has_amd64 }}
+          HAS_ARM64: ${{ needs.prepare.outputs.has_arm64 }}
+          HARDEN_MODE: ${{ needs.prepare.outputs.harden_mode }}
+          AMD64_RESULT: ${{ needs.build-amd64.result }}
+          ARM64_RESULT: ${{ needs.build-arm64.result }}
+          HARDENED_AMD64: ${{ needs.build-amd64.outputs.hardened }}
+          HARDENED_ARM64: ${{ needs.build-arm64.outputs.hardened }}
+        run: |
+          sources=""
+          staging_repo="ghcr.io/${GITHUB_REPOSITORY}"
+          if [[ "$HARDEN_MODE" == "true" ]]; then
+            if [[ "$HAS_AMD64" == "true" ]]; then
+              if [[ "$HARDENED_AMD64" == "success" ]]; then
+                sources="${staging_repo}:${STAGING_PREFIX}-hardened-amd64"
+              elif [[ "$AMD64_RESULT" == "success" ]]; then
+                echo "::warning::amd64 hardening failed, tagging the standard image"
+                sources="${staging_repo}:${STAGING_PREFIX}-amd64"
+              fi
+            fi
+            if [[ "$HAS_ARM64" == "true" ]]; then
+              if [[ "$HARDENED_ARM64" == "success" ]]; then
+                sources="${sources} ${staging_repo}:${STAGING_PREFIX}-hardened-arm64"
+              elif [[ "$ARM64_RESULT" == "success" ]]; then
+                echo "::warning::arm64 hardening failed, tagging the standard image"
+                sources="${sources} ${staging_repo}:${STAGING_PREFIX}-arm64"
+              fi
+            fi
+          else
+            if [[ "$HAS_AMD64" == "true" && "$AMD64_RESULT" == "success" ]]; then
+              sources="${staging_repo}:${STAGING_PREFIX}-amd64"
+            fi
+            if [[ "$HAS_ARM64" == "true" && "$ARM64_RESULT" == "success" ]]; then
+              sources="${sources} ${staging_repo}:${STAGING_PREFIX}-arm64"
+            fi
+          fi
+          sources=$(echo "$sources" | xargs)
+
+          if [ -z "$sources" ]; then
+            echo "::error::No successful arch builds to create manifest from"
+            exit 1
+          fi
+
+          missing=""
+          if [[ "$HAS_AMD64" == "true" ]] && ! grep -q -- "-amd64" <<<"$sources"; then missing="${missing} amd64"; fi
+          if [[ "$HAS_ARM64" == "true" ]] && ! grep -q -- "-arm64" <<<"$sources"; then missing="${missing} arm64"; fi
+          if [ -n "$(echo "$missing" | xargs)" ]; then
+            echo "::error::Required architecture(s) missing from successful builds:${missing}. Refusing to overwrite the multi-arch tags with a partial manifest."
+            exit 1
+          fi
+
+          IFS=',' read -ra TAGS <<< "$CONTAINER_TAGS"
+          for tag in "${TAGS[@]}"; do
+            tag=$(echo "$tag" | xargs)
+            if [ -z "$tag" ]; then continue; fi
+            echo "Creating manifest for: $tag"
+            docker buildx imagetools create -t "$tag" $sources
+          done
+
+          if [ -n "${CONTAINER_TAGS_HARDENED:-}" ]; then
+            hard_sources=""
+            if [[ "$HAS_AMD64" == "true" && "$HARDENED_AMD64" == "success" ]]; then
+              hard_sources="${staging_repo}:${STAGING_PREFIX}-hardened-amd64"
+            fi
+            if [[ "$HAS_ARM64" == "true" && "$HARDENED_ARM64" == "success" ]]; then
+              hard_sources="${hard_sources} ${staging_repo}:${STAGING_PREFIX}-hardened-arm64"
+            fi
+            hard_sources=$(echo "$hard_sources" | xargs)
+            if [ -n "$hard_sources" ]; then
+              IFS=',' read -ra HTAGS <<< "$CONTAINER_TAGS_HARDENED"
+              for tag in "${HTAGS[@]}"; do
+                tag=$(echo "$tag" | xargs)
+                if [ -z "$tag" ]; then continue; fi
+                echo "Creating hardened manifest for: $tag"
+                docker buildx imagetools create -t "$tag" $hard_sources
+              done
+            else
+              echo "::warning::No successful hardened builds, skipping hardened tags"
+            fi
+          fi
+
+      - name: Cleanup staging tags
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STAGING_PREFIX: ${{ needs.prepare.outputs.staging_prefix }}
+        run: |
+          owner="$(echo "${GITHUB_REPOSITORY%%/*}" | tr '[:upper:]' '[:lower:]')"
+          pkg="$(echo "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')"
+          tags="${STAGING_PREFIX}-amd64 ${STAGING_PREFIX}-arm64 ${STAGING_PREFIX}-hardened-amd64 ${STAGING_PREFIX}-hardened-arm64"
+          versions="$(gh api --paginate "/orgs/${owner}/packages/container/${pkg}/versions" 2>/dev/null | jq -s 'add // []' 2>/dev/null || echo '[]')"
+          for tag in $tags; do
+            vid="$(echo "${versions}" | jq -r --arg t "${tag}" '.[] | select(.metadata.container.tags == [$t]) | .id' 2>/dev/null | head -n 1)"
+            if [ -n "${vid}" ] && [ "${vid}" != "null" ]; then
+              if gh api -X DELETE "/orgs/${owner}/packages/container/${pkg}/versions/${vid}" >/dev/null 2>&1; then
+                echo "Deleted staging tag ${tag} (version ${vid})"
+              else
+                echo "Could not delete staging tag ${tag} (version ${vid}) - leaving it"
+              fi
+            fi
+          done
+
+  summary:
+    name: "summary (${{ inputs.php_version && format('php{0} ', inputs.php_version) || '' }}${{ inputs.distro }}${{ inputs.distro_variant && format('_{0}', inputs.distro_variant) || '' }})"
+    runs-on: ubuntu-latest
+    needs: [prepare, build-amd64, build-arm64, squash, manifest]
+    if: always() && github.event_name != 'pull_request'
+    steps:
+      - name: Build Summary
+        env:
+          AMD64_RESULT: ${{ needs.build-amd64.result }}
+          ARM64_RESULT: ${{ needs.build-arm64.result }}
+          HARDENED_AMD64_RESULT: ${{ needs.build-amd64.outputs.hardened }}
+          HARDENED_ARM64_RESULT: ${{ needs.build-arm64.outputs.hardened }}
+          SQUASH_RESULT: ${{ needs.squash.result }}
+          MANIFEST_RESULT: ${{ needs.manifest.result }}
+          HARDEN_MODE: ${{ needs.prepare.outputs.harden_mode }}
+          CONTAINER_TAGS: ${{ needs.prepare.outputs.container_tags }}
+          CONTAINER_TAGS_HARDENED: ${{ needs.prepare.outputs.container_tags_hardened }}
+          HAS_AMD64: ${{ needs.prepare.outputs.has_amd64 }}
+          HAS_ARM64: ${{ needs.prepare.outputs.has_arm64 }}
+        run: |
+          status_icon() {
+            case "$1" in
+              success) echo "pass" ;;
+              skipped) echo "skip" ;;
+              *) echo "FAIL" ;;
+            esac
+          }
+
+          amd64_status=$(status_icon "$AMD64_RESULT")
+          arm64_status=$(status_icon "$ARM64_RESULT")
+          hardened_amd64_status=$(status_icon "$HARDENED_AMD64_RESULT")
+          hardened_arm64_status=$(status_icon "$HARDENED_ARM64_RESULT")
+          squash_status=$(status_icon "$SQUASH_RESULT")
+          manifest_status=$(status_icon "$MANIFEST_RESULT")
+
+          {
+            echo "## Container Build Summary"
+            echo ""
+            if [ -n "${HARDEN_MODE:-}" ] && [ "${HARDEN_MODE}" != "off" ]; then
+              echo "Harden mode: \`${HARDEN_MODE}\`"
+              echo ""
+            fi
+            echo "| Architecture | Status |"
+            echo "|-------------|--------|"
+            if [[ "$HAS_AMD64" == "true" ]]; then
+              echo "| amd64 | ${amd64_status} |"
+            fi
+            if [[ "$HAS_ARM64" == "true" ]]; then
+              echo "| arm64 | ${arm64_status} |"
+            fi
+            if [[ "$HARDEN_MODE" == "both" ]]; then
+              if [[ "$HAS_AMD64" == "true" ]]; then
+                echo "| amd64 hardened | ${hardened_amd64_status} |"
+              fi
+              if [[ "$HAS_ARM64" == "true" ]]; then
+                echo "| arm64 hardened | ${hardened_arm64_status} |"
+              fi
+              echo "| Squash | ${squash_status} |"
+            elif [[ "$HARDEN_MODE" == "true" ]]; then
+              echo "| Squash | ${squash_status} |"
+            fi
+            echo "| Manifest | ${manifest_status} |"
+            echo ""
+
+            if [[ "$MANIFEST_RESULT" == "success" ]]; then
+              echo "### Tags Pushed"
+              echo ""
+              IFS=',' read -ra TAGS <<< "$CONTAINER_TAGS"
+              for tag in "${TAGS[@]}"; do
+                tag=$(echo "$tag" | xargs)
+                if [ -n "$tag" ]; then
+                  echo "- \`${tag}\`"
+                fi
+              done
+              if [ -n "${CONTAINER_TAGS_HARDENED:-}" ]; then
+                echo ""
+                echo "### Hardened Tags Pushed"
+                echo ""
+                IFS=',' read -ra HTAGS <<< "$CONTAINER_TAGS_HARDENED"
+                for tag in "${HTAGS[@]}"; do
+                  tag=$(echo "$tag" | xargs)
+                  if [ -n "$tag" ]; then
+                    echo "- \`${tag}\`"
+                  fi
+                done
+              fi
+            fi
+          } >> $GITHUB_STEP_SUMMARY
+
+          if [[ "$AMD64_RESULT" != "success" && "$HAS_AMD64" == "true" ]]; then
+            echo "::error::amd64 build failed (status: ${AMD64_RESULT})"
+          fi
+          if [[ "$ARM64_RESULT" != "success" && "$HAS_ARM64" == "true" ]]; then
+            echo "::error::arm64 build failed (status: ${ARM64_RESULT})"
+          fi
+          if [[ "$MANIFEST_RESULT" != "success" ]]; then
+            echo "::error::Manifest creation failed (status: ${MANIFEST_RESULT})"
+          fi
+
+          if [[ "$AMD64_RESULT" == "failure" || "$ARM64_RESULT" == "failure" || "$MANIFEST_RESULT" == "failure" ]]; then
+            exit 1
+          fi
+
+          if [[ "$HARDEN_MODE" != "off" && "$HARDEN_MODE" != "" ]]; then
+            if [[ "$HAS_AMD64" == "true" && "$HARDENED_AMD64_RESULT" == "failure" ]]; then
+              echo "::error::amd64 hardening failed"
+              exit 1
+            fi
+            if [[ "$HAS_ARM64" == "true" && "$HARDENED_ARM64_RESULT" == "failure" ]]; then
+              echo "::error::arm64 hardening failed"
+              exit 1
+            fi
+          fi
+          if [[ "$HARDEN_MODE" != "off" && "$SQUASH_RESULT" == "failure" ]]; then
+            echo "::error::hardened squash failed"
+            exit 1
+          fi

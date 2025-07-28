@@ -1,0 +1,198 @@
+name: encrypt
+
+on:
+  workflow_call:
+    inputs:
+      api-url:
+        description: "Override API URL"
+        required: false
+        type: string
+        default: ""
+      product:
+        description: ""
+        required: false
+        type: string
+        default: ""
+    secrets:
+      LICENSE_RECIPIENTS_KEY:
+        description: "token"
+        required: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout Repository
+        id: checkout
+        uses: actions/checkout@v6
+
+      - name: Checkout Feature Schema
+        id: feature_schema_checkout
+        uses: actions/checkout@v6
+        continue-on-error: true
+        with:
+          repository: tiredofit/license
+          token: ${{ secrets.LICENSE_PAT }}
+          sparse-checkout: features.yaml
+          sparse-checkout-cone-mode: false
+          path: .license
+
+      - name: Stage Feature Schema
+        id: feature_schema
+        shell: bash
+        run: |
+          if [ -f .license/features.yaml ]; then
+            mkdir -p features
+            cp .license/features.yaml features/features.yaml
+            echo "feature schema staged from license repo"
+          else
+            echo "::warning::license repo feature schema unavailable - using the nfx default"
+          fi
+
+      - name: Fetch Recipients
+        id: fetch_recipients
+        shell: bash
+        env:
+          API_URL: ${{ inputs.api-url }}
+          VARS_API_URL: ${{ vars.LICENSE_API_URL }}
+          PRODUCT_OVERRIDE: ${{ inputs.product }}
+          RECIPIENTS_KEY: ${{ secrets.LICENSE_RECIPIENTS_KEY }}
+        run: |
+          set -euo pipefail
+          api_url="${VARS_API_URL:-${API_URL:-https://nexus.nfrastack.com}}"
+          if [ -z "$api_url" ]; then
+            echo "::error::LICENSE_API_URL org variable (or api-url input) is required"
+            exit 1
+          fi
+          slug="${PRODUCT_OVERRIDE:-}"
+          if [ -z "$slug" ]; then
+            repo="${GITHUB_REPOSITORY#*/}"
+            slug="${repo#container-}"
+            slug="$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]')"
+          fi
+          if [ -z "${RECIPIENTS_KEY:-}" ]; then
+            echo "::error::LICENSE_RECIPIENTS_KEY secret is not set"
+            exit 1
+          fi
+          code=$(curl -sS -o recipients.json -w "%{http_code}" \
+            -H "Authorization: Bearer ${RECIPIENTS_KEY}" \
+            "${api_url}/v1/recipients?product=${slug}")
+          if [ "$code" != "200" ]; then
+            echo "::error::recipients fetch failed for product '${slug}' (HTTP ${code})"
+            cat recipients.json
+            exit 1
+          fi
+          jq -r '.keys // [] | .[]' recipients.json | grep -v '^[[:space:]]*$' > recipients || true
+          count=$(wc -l < recipients | tr -d ' ')
+          echo "product=${slug} recipients=${count}" >> "$GITHUB_STEP_SUMMARY"
+          echo "product=${slug} recipients=${count}"
+          if [ "$count" -eq 0 ]; then
+            echo "::warning::no active recipients for product '${slug}'"
+          fi
+          echo "product=${slug}" >> "$GITHUB_OUTPUT"
+          echo "count=${count}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Dependencies
+        id: install
+        shell: bash
+        run: |
+          sudo apt-get update > /dev/null 2>&1
+          sudo apt install age > /dev/null 2>&1
+
+      #- name: secrets
+      #  id: secrets
+      #  shell: bash
+      #  run: |
+      #    set -x
+      #    SECRET_VALUE=$(curl -s -H "Authorization: token ${{ secrets.LICENSE_PAT }}" \
+      #      "https://api.github.com/repos/tiredofit/license/actions/secrets/FOO" \
+      #      | jq -r '.')
+      #    echo "The secret value is: $SECRET_VALUE"
+
+      #- name: Decrypt
+      #  id: decrypt_existing
+      #  shell: bash
+      #  run: |
+      #    Containerfile="${1:-Containerfile}"
+      #    IMAGE_PATTERN=$(grep -E 'FROM .*' "$Containerfile" | grep -v -E 'FROM .* as' | awk '{print $2}')
+      #    IMAGE_PATTERN=$(echo "$IMAGE_PATTERN" | head -n1)
+      #    IMAGE_VARIABLES=$(echo "$IMAGE_PATTERN" | grep -oP '\$\{([^}]+)\}' | sed 's/\${\([^}]*\)}/\1/' | sort -u)
+      #    for IMAGEVAR in $IMAGE_VARIABLES; do
+      #        if [[ -z "${!IMAGEVAR}" ]]; then
+      #            # Try to read from Containerfile ARG
+      #            IMAGEVARVALUE=$(grep -m1 -i "ARG ${IMAGEVAR}=" "$Containerfile" | cut -d= -f2- | tr -d '"' | tr -d "'")
+      #            if [[ -z "$IMAGEVARVALUE" ]]; then
+      #                # Try to read from Containerfile ENV
+      #                IMAGEVARVALUE=$(grep -m1 -i "ENV ${IMAGEVAR}=" "$Containerfile" | cut -d= -f2- | tr -d '"' | tr -d "'")
+      #            fi
+      #            if [[ -n "$IMAGEVARVALUE" ]]; then
+      #                export "$IMAGEVAR"="$IMAGEVARVALUE
+      #            fi
+      #        fi
+      #    done
+      #
+      #    eval "EXPANDED_IMAGE=\"$IMAGE_PATTERN\""
+      #    CONTAINER_ID=$(docker create --entrypoint /bin/sleep ${EXPANDED_IMAGE} 120)
+      #    docker start $CONTAINER_ID
+      #    docker exec -i  ${CONTAINER_ID} sh -c "find /container -type f -name '*' -print0 | tar -cf /encrypted.tar -T - ; sleep 1"
+      #    docker cp $CONTAINER_ID:/encrypted.tar ./encrypted.tar
+      #    sudo tar xpf ./encrypted.tar -C ./rootfs --same-owner
+      #    docker rm -f $CONTAINER_ID
+      #    rm -rf ./encrypted.tar
+      #
+      #    ## Decrypt the files with master key
+      #    for file in $(find ./rootfs -type f -name "*.age"); do
+      #        age --decrypt -i "$privatekey" "$file" > "${file%.age}"
+      #        chown --reference "${file}" "${file%.age}"
+      #        chmod --reference "${file}" "${file%.age}"
+      #        touch --reference "${file}" "${file%.age}"
+      #        rm "${file}"
+      #    done
+
+      - name: Encrypt
+        id: encrypt
+        shell: bash
+        env:
+          PRODUCT: ${{ steps.fetch_recipients.outputs.product }}
+        run: |
+          set +x
+          adv_count=0
+          if [ -d ./rootfs ]; then
+            adv_count=$(find ./rootfs -type f -name "*.advanced" | wc -l | tr -d ' ')
+          fi
+          if [ ! -s recipients ]; then
+            if [ "${adv_count}" -gt 0 ]; then
+              echo "::error::${adv_count} .advanced file(s) need encryption but no recipients are available for product '${PRODUCT:-unknown}' - refusing to ship plaintext"
+              exit 1
+            fi
+            echo "::warning::no recipients and no .advanced files - nothing to encrypt"
+            exit 0
+          fi
+          pubkey=$(mktemp)
+          trap 'rm -rf "${pubkey}"' EXIT
+          cp recipients "$pubkey"
+
+          for file in $(find ./rootfs -type f -name "*.advanced"); do
+              if [ ! -f cleanup.sh ] ; then
+                  echo "#!/bin/bash" > cleanup.sh
+                  chmod +x cleanup.sh
+              fi
+
+              age -R "$pubkey" "$file" > "${file}".age
+              chown --reference "$file" "${file}".age
+              chmod --reference "$file" "${file}".age
+              touch --reference "$file" "${file}".age
+              echo "rm -rf \"${file}\"" >> cleanup.sh
+          done
+
+          rm -rf "${pubkey}"
+      - name: Upload Encrypted Files
+        uses: actions/upload-artifact@v7
+        with:
+          name: encrypted-artifacts
+          if-no-files-found: warn
+          path: |
+            ./rootfs/**/*.age
+            cleanup.sh
+            features/features.yaml
