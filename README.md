@@ -181,6 +181,7 @@ Key: `php_version_latest: "false"` on Debian entries means `docker pull nfrastac
 | `push_dockerhub`     | boolean | `true`                    | Push to DockerHub                                                           |
 | `push_ghcr`          | boolean | `true`                    | Push to GHCR                                                                |
 | `build_args`         | string  | -                         | Extra build-args (newline-separated `KEY=VALUE`)                            |
+| `harden`             | string  | `"false"`               | `"false"` off  `"true"` hardened content overwrites tags  `"both"` adds `-hardened` tags |
 | `base_image_version` | string  | -                         | Pin base image to a version. See [Pinning](#pinning-base-image-versions)    |
 | `base_image_digest`  | string  | -                         | Pin base image to SHA digest. Overrides tag entirely                        |
 
@@ -243,18 +244,26 @@ To build amd64-only (things that won't compile on ARM):
 
 ## Build Flow
 
-Each workflow call executes 5 jobs:
+Each workflow call executes 5 jobs, with or without hardening, hardening
+is a stage inside each arch build.
 
 ```
 prepare  -->  build-amd64  -->  manifest  -->  summary
              build-arm64  --|
 ```
 
+With hardening (`harden: "true"`, `"both"` or `"hardened-default"`), each
+arch build derives a hardened image from its own just-pushed staging image
+(`FROM` staging + `RUN nfx container harden`), squashes it, and pushes a
+`-hardened` staging tag  all inside the same job, and only if the regular
+build succeeded:
+
 1. **prepare**: Checkout, download encrypted artifacts, compute tags, label Containerfile, upload workspace
-2. **build-amd64**: Native amd64 build, push staging image
-3. **build-arm64**: Native arm64 build, push staging image (skipped if not in platforms)
-4. **manifest**: Merge per-arch images into multi-arch manifests for all final tags
-5. **summary**: Write pass/fail table to GitHub Actions summary, emit error annotations
+2. **build-amd64 / build-arm64**: Native per-arch build, push staging image. When hardening is enabled and the build succeeds, the same job then hardens the staged image, squashes it to a single layer, and pushes the `-hardened` staging tag (never a second full build; a harden failure never blocks the regular tags)
+3. **manifest**: Merge per-arch images into multi-arch manifests for all final tags
+4. **summary**: Write pass/fail table to GitHub Actions summary, emit error annotations
+
+`harden: "true"` puts hardened content on the bare tags. `"both"` keeps normal tags untouched and adds `-hardened` tags from the derived hardened images. `"hardened-default"` puts hardened content on the bare tags and regular content on `-prime` tags.
 
 ## Error Handling
 

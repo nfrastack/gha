@@ -32,6 +32,11 @@
 #
 #   build_args        - Additional build-args passed to docker build (newline-separated KEY=VALUE)
 #
+#   harden            - Hardened image handling: (default: "false")
+#                       "true" (hardened content overwrites the intended tags),
+#                       "both" (normal tags plus extra "-hardened" tags).
+#                       Squashes the result to a single layer
+#
 # TAG GENERATION EXAMPLES:
 #
 #   Simple image (e.g. container-redis) on main push:
@@ -112,6 +117,11 @@ on:
         required: false
         type: boolean
         default: true
+      harden:
+        required: false
+        type: string
+        default: "false"
+        description: "Hardened image handling: 'false' (default), 'true' (overwrite tags), 'both' (normal tags plus '-hardened' tags)."
       build_args:
         required: false
         type: string
@@ -135,7 +145,10 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       container_tags: ${{ steps.prep.outputs.container_tags }}
+      container_tags_hardened: ${{ steps.prep.outputs.container_tags_hardened }}
       build_args: ${{ steps.prep.outputs.build_args }}
+      build_args_hardened: ${{ steps.prep.outputs.build_args_hardened }}
+      harden_mode: ${{ steps.prep.outputs.harden_mode }}
       has_arm64: ${{ steps.arch.outputs.has_arm64 }}
       has_amd64: ${{ steps.arch.outputs.has_amd64 }}
       staging_prefix: ${{ steps.prep.outputs.staging_prefix }}
@@ -191,6 +204,7 @@ jobs:
           INPUT_PUSH_DOCKERHUB: ${{ inputs.push_dockerhub }}
           INPUT_PUSH_GHCR: ${{ inputs.push_ghcr }}
           INPUT_BUILD_ARGS: ${{ inputs.build_args }}
+          INPUT_HARDEN: ${{ inputs.harden }}
           INPUT_BASE_IMAGE_VERSION: ${{ inputs.base_image_version }}
           INPUT_BASE_IMAGE_DIGEST: ${{ inputs.base_image_digest }}
           INPUT_BASE_IMAGE_PHP_PREFIX: ${{ inputs.base_image_php_prefix }}
@@ -418,6 +432,29 @@ jobs:
           echo "$build_args" >> $GITHUB_OUTPUT
           echo "BUILDARGS_EOF" >> $GITHUB_OUTPUT
 
+          # HARDEN tri-state: false / true (overwrite tags) / both (+ -hardened tags).
+          # Runs after build_args so both arg sets stay complete.
+          HARDEN_MODE="$(echo "${INPUT_HARDEN:-false}" | tr '[:upper:]' '[:lower:]')"
+          case "${HARDEN_MODE}" in true|both) ;; *) HARDEN_MODE="off" ;; esac
+          echo "harden_mode=${HARDEN_MODE}" >> $GITHUB_OUTPUT
+
+          container_tags_hardened=""
+          build_args_hardened=""
+          if [ "${HARDEN_MODE}" = "true" ]; then
+            # Hardened content takes the intended tags: rebuild args in place.
+            build_args="${build_args}${build_args:+$'\n'}HARDEN=true"
+            echo "build_args<<BUILDARGS_EOF" >> $GITHUB_OUTPUT
+            echo "$build_args" >> $GITHUB_OUTPUT
+            echo "BUILDARGS_EOF" >> $GITHUB_OUTPUT
+          elif [ "${HARDEN_MODE}" = "both" ]; then
+            container_tags_hardened="$(echo "${final_tags}" | tr ',' '\n' | sed 's/$/-hardened/' | paste -sd, -)"
+            build_args_hardened="${build_args}${build_args:+$'\n'}HARDEN=true"
+          fi
+          echo "container_tags_hardened=${container_tags_hardened}" >> $GITHUB_OUTPUT
+          echo "build_args_hardened<<BUILDARGS_HARDENED_EOF" >> $GITHUB_OUTPUT
+          echo "${build_args_hardened}" >> $GITHUB_OUTPUT
+          echo "BUILDARGS_HARDENED_EOF" >> $GITHUB_OUTPUT
+
       - name: Label Containerfile
         run: |
           image_name=${GITHUB_REPOSITORY/${GITHUB_REPOSITORY_OWNER}\/container-/image.}
@@ -539,11 +576,171 @@ jobs:
           tags: ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.staging_prefix }}-arm64
           build-args: ${{ needs.prepare.outputs.build_args }}
 
+  build-amd64-hardened:
+    name: "build-amd64-hardened (${{ inputs.php_version && format('php{0} ', inputs.php_version) || '' }}${{ inputs.distro }}${{ inputs.distro_variant && format('_{0}', inputs.distro_variant) || '' }})"
+    runs-on: ubuntu-latest
+    needs: prepare
+    if: needs.prepare.outputs.harden_mode == 'both' && needs.prepare.outputs.has_amd64 == 'true' && github.event_name != 'pull_request'
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      build_file: Containerfile
+    steps:
+      - name: Download workspace
+        uses: actions/download-artifact@v8
+        with:
+          name: build-workspace-${{ github.run_id }}-${{ inputs.php_version }}-${{ inputs.distro }}-${{ inputs.distro_variant }}-${{ inputs.image_variant }}
+
+      - name: Extract workspace
+        run: tar xf workspace.tar && rm workspace.tar
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to DockerHub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (amd64 hardened)
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./${{ env.build_file }}
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.staging_prefix }}-hardened-amd64
+          build-args: ${{ needs.prepare.outputs.build_args_hardened }}
+
+  build-arm64-hardened:
+    name: "build-arm64-hardened (${{ inputs.php_version && format('php{0} ', inputs.php_version) || '' }}${{ inputs.distro }}${{ inputs.distro_variant && format('_{0}', inputs.distro_variant) || '' }})"
+    runs-on: ubuntu-24.04-arm
+    needs: prepare
+    if: needs.prepare.outputs.harden_mode == 'both' && needs.prepare.outputs.has_arm64 == 'true' && github.event_name != 'pull_request'
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    env:
+      build_file: Containerfile
+    steps:
+      - name: Download workspace
+        uses: actions/download-artifact@v8
+        with:
+          name: build-workspace-${{ github.run_id }}-${{ inputs.php_version }}-${{ inputs.distro }}-${{ inputs.distro_variant }}-${{ inputs.image_variant }}
+
+      - name: Extract workspace (restores file permissions)
+        run: tar xf workspace.tar && rm workspace.tar
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to DockerHub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push (arm64 hardened)
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./${{ env.build_file }}
+          platforms: linux/arm64
+          push: true
+          provenance: false
+          tags: ghcr.io/${{ github.repository }}:${{ needs.prepare.outputs.staging_prefix }}-hardened-arm64
+          build-args: ${{ needs.prepare.outputs.build_args_hardened }}
+
+  squash:
+    name: "squash hardened (${{ inputs.php_version && format('php{0} ', inputs.php_version) || '' }}${{ inputs.distro }}${{ inputs.distro_variant && format('_{0}', inputs.distro_variant) || '' }})"
+    runs-on: ubuntu-latest
+    needs: [prepare, build-amd64, build-arm64, build-amd64-hardened, build-arm64-hardened]
+    if: always() && github.event_name != 'pull_request' && needs.prepare.outputs.harden_mode != 'off' && needs.prepare.outputs.harden_mode != ''
+    env:
+      HARDEN_MODE: ${{ needs.prepare.outputs.harden_mode }}
+      STAGING_PREFIX: ${{ needs.prepare.outputs.staging_prefix }}
+      HAS_AMD64: ${{ needs.prepare.outputs.has_amd64 }}
+      HAS_ARM64: ${{ needs.prepare.outputs.has_arm64 }}
+      AMD64_RESULT: ${{ needs.build-amd64.result }}
+      ARM64_RESULT: ${{ needs.build-arm64.result }}
+      HARDENED_AMD64_RESULT: ${{ needs.build-amd64-hardened.result }}
+      HARDENED_ARM64_RESULT: ${{ needs.build-arm64-hardened.result }}
+    steps:
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Fetch squash generator
+        uses: actions/checkout@v6
+        with:
+          repository: nfrastack/gha
+          ref: main
+          path: .gha
+
+      - name: Squash staging images to single layers
+        run: |
+          staging_repo="ghcr.io/${GITHUB_REPOSITORY}"
+          squash_tags=""
+          if [ "${HARDEN_MODE}" = "both" ]; then
+            if [[ "$HAS_AMD64" == "true" && "$HARDENED_AMD64_RESULT" == "success" ]]; then
+              squash_tags="${squash_tags} ${staging_repo}:${STAGING_PREFIX}-hardened-amd64:linux/amd64"
+            fi
+            if [[ "$HAS_ARM64" == "true" && "$HARDENED_ARM64_RESULT" == "success" ]]; then
+              squash_tags="${squash_tags} ${staging_repo}:${STAGING_PREFIX}-hardened-arm64:linux/arm64"
+            fi
+          else
+            if [[ "$HAS_AMD64" == "true" && "$AMD64_RESULT" == "success" ]]; then
+              squash_tags="${squash_tags} ${staging_repo}:${STAGING_PREFIX}-amd64:linux/amd64"
+            fi
+            if [[ "$HAS_ARM64" == "true" && "$ARM64_RESULT" == "success" ]]; then
+              squash_tags="${squash_tags} ${staging_repo}:${STAGING_PREFIX}-arm64:linux/arm64"
+            fi
+          fi
+          squash_tags=$(echo "$squash_tags" | xargs)
+          if [ -z "$squash_tags" ]; then
+            echo "::error::No successful builds to squash"
+            exit 1
+          fi
+          rm -rf .squash && mkdir -p .squash
+          for entry in $squash_tags; do
+            platform="${entry##*:}"
+            staging_tag="${entry%:*}"
+            echo "Squashing ${staging_tag} (${platform})"
+            docker pull "${staging_tag}" || exit 1
+            rm -rf .squash/ctx && mkdir -p .squash/ctx
+            python3 .gha/.github/scripts/squash-image.py "${staging_tag}" .squash/ctx || exit 1
+            docker buildx build --platform "${platform}" --push \
+              -f .squash/ctx/Containerfile.squash -t "${staging_tag}" .squash/ctx || exit 1
+          done
+
   manifest:
     name: "manifest (${{ inputs.php_version && format('php{0} ', inputs.php_version) || '' }}${{ inputs.distro }}${{ inputs.distro_variant && format('_{0}', inputs.distro_variant) || '' }})"
     runs-on: ubuntu-latest
-    needs: [prepare, build-amd64, build-arm64]
-    if: always() && github.event_name != 'pull_request' && (needs.build-amd64.result == 'success' || needs.build-arm64.result == 'success')
+    needs: [prepare, build-amd64, build-arm64, build-amd64-hardened, build-arm64-hardened, squash]
+    if: always() && github.event_name != 'pull_request' && (needs.build-amd64.result == 'success' || needs.build-arm64.result == 'success' || needs.build-amd64-hardened.result == 'success' || needs.build-arm64-hardened.result == 'success')
     steps:
       - name: Login to DockerHub
         uses: docker/login-action@v4
@@ -564,11 +761,14 @@ jobs:
       - name: Create and push manifests
         env:
           CONTAINER_TAGS: ${{ needs.prepare.outputs.container_tags }}
+          CONTAINER_TAGS_HARDENED: ${{ needs.prepare.outputs.container_tags_hardened }}
           STAGING_PREFIX: ${{ needs.prepare.outputs.staging_prefix }}
           HAS_AMD64: ${{ needs.prepare.outputs.has_amd64 }}
           HAS_ARM64: ${{ needs.prepare.outputs.has_arm64 }}
           AMD64_RESULT: ${{ needs.build-amd64.result }}
           ARM64_RESULT: ${{ needs.build-arm64.result }}
+          HARDENED_AMD64_RESULT: ${{ needs.build-amd64-hardened.result }}
+          HARDENED_ARM64_RESULT: ${{ needs.build-arm64-hardened.result }}
         run: |
           # Determine which source images to use
           sources=""
@@ -595,6 +795,30 @@ jobs:
             docker buildx imagetools create -t "$tag" $sources
           done
 
+          # Hardened tags (harden=both): same flow, hardened staging sources
+          # (already squashed to single layers by the squash job).
+          if [ -n "${CONTAINER_TAGS_HARDENED:-}" ]; then
+            hard_sources=""
+            if [[ "$HAS_AMD64" == "true" && "$HARDENED_AMD64_RESULT" == "success" ]]; then
+              hard_sources="${staging_repo}:${STAGING_PREFIX}-hardened-amd64"
+            fi
+            if [[ "$HAS_ARM64" == "true" && "$HARDENED_ARM64_RESULT" == "success" ]]; then
+              hard_sources="${hard_sources} ${staging_repo}:${STAGING_PREFIX}-hardened-arm64"
+            fi
+            hard_sources=$(echo "$hard_sources" | xargs)
+            if [ -n "$hard_sources" ]; then
+              IFS=',' read -ra HTAGS <<< "$CONTAINER_TAGS_HARDENED"
+              for tag in "${HTAGS[@]}"; do
+                tag=$(echo "$tag" | xargs)
+                if [ -z "$tag" ]; then continue; fi
+                echo "Creating hardened manifest for: $tag"
+                docker buildx imagetools create -t "$tag" $hard_sources
+              done
+            else
+              echo "::warning::No successful hardened builds, skipping hardened tags"
+            fi
+          fi
+
       - name: Cleanup staging tags
         if: always()
         continue-on-error: true
@@ -604,15 +828,20 @@ jobs:
   summary:
     name: "summary (${{ inputs.php_version && format('php{0} ', inputs.php_version) || '' }}${{ inputs.distro }}${{ inputs.distro_variant && format('_{0}', inputs.distro_variant) || '' }})"
     runs-on: ubuntu-latest
-    needs: [prepare, build-amd64, build-arm64, manifest]
+    needs: [prepare, build-amd64, build-arm64, build-amd64-hardened, build-arm64-hardened, squash, manifest]
     if: always() && github.event_name != 'pull_request'
     steps:
       - name: Build Summary
         env:
           AMD64_RESULT: ${{ needs.build-amd64.result }}
           ARM64_RESULT: ${{ needs.build-arm64.result }}
+          HARDENED_AMD64_RESULT: ${{ needs.build-amd64-hardened.result }}
+          HARDENED_ARM64_RESULT: ${{ needs.build-arm64-hardened.result }}
+          SQUASH_RESULT: ${{ needs.squash.result }}
           MANIFEST_RESULT: ${{ needs.manifest.result }}
+          HARDEN_MODE: ${{ needs.prepare.outputs.harden_mode }}
           CONTAINER_TAGS: ${{ needs.prepare.outputs.container_tags }}
+          CONTAINER_TAGS_HARDENED: ${{ needs.prepare.outputs.container_tags_hardened }}
           HAS_AMD64: ${{ needs.prepare.outputs.has_amd64 }}
           HAS_ARM64: ${{ needs.prepare.outputs.has_arm64 }}
         run: |
@@ -627,11 +856,18 @@ jobs:
 
           amd64_status=$(status_icon "$AMD64_RESULT")
           arm64_status=$(status_icon "$ARM64_RESULT")
+          hardened_amd64_status=$(status_icon "$HARDENED_AMD64_RESULT")
+          hardened_arm64_status=$(status_icon "$HARDENED_ARM64_RESULT")
+          squash_status=$(status_icon "$SQUASH_RESULT")
           manifest_status=$(status_icon "$MANIFEST_RESULT")
 
           {
             echo "## Container Build Summary"
             echo ""
+            if [ -n "${HARDEN_MODE:-}" ] && [ "${HARDEN_MODE}" != "off" ]; then
+              echo "Harden mode: \`${HARDEN_MODE}\`"
+              echo ""
+            fi
             echo "| Architecture | Status |"
             echo "|-------------|--------|"
             if [[ "$HAS_AMD64" == "true" ]]; then
@@ -639,6 +875,17 @@ jobs:
             fi
             if [[ "$HAS_ARM64" == "true" ]]; then
               echo "| arm64 | ${arm64_status} |"
+            fi
+            if [[ "$HARDEN_MODE" == "both" ]]; then
+              if [[ "$HAS_AMD64" == "true" ]]; then
+                echo "| amd64 hardened | ${hardened_amd64_status} |"
+              fi
+              if [[ "$HAS_ARM64" == "true" ]]; then
+                echo "| arm64 hardened | ${hardened_arm64_status} |"
+              fi
+              echo "| Squash | ${squash_status} |"
+            elif [[ "$HARDEN_MODE" == "true" ]]; then
+              echo "| Squash | ${squash_status} |"
             fi
             echo "| Manifest | ${manifest_status} |"
             echo ""
@@ -653,6 +900,18 @@ jobs:
                   echo "- \`${tag}\`"
                 fi
               done
+              if [ -n "${CONTAINER_TAGS_HARDENED:-}" ]; then
+                echo ""
+                echo "### Hardened Tags Pushed"
+                echo ""
+                IFS=',' read -ra HTAGS <<< "$CONTAINER_TAGS_HARDENED"
+                for tag in "${HTAGS[@]}"; do
+                  tag=$(echo "$tag" | xargs)
+                  if [ -n "$tag" ]; then
+                    echo "- \`${tag}\`"
+                  fi
+                done
+              fi
             fi
           } >> $GITHUB_STEP_SUMMARY
 
@@ -669,5 +928,22 @@ jobs:
 
           # Fail the summary job if any required build failed
           if [[ "$AMD64_RESULT" == "failure" || "$ARM64_RESULT" == "failure" || "$MANIFEST_RESULT" == "failure" ]]; then
+            exit 1
+          fi
+
+          # Hardened builds are required when hardening is on: a failed
+          # hardened/squash step must not silently drop the hardened tags.
+          if [[ "$HARDEN_MODE" == "both" ]]; then
+            if [[ "$HAS_AMD64" == "true" && "$HARDENED_AMD64_RESULT" == "failure" ]]; then
+              echo "::error::amd64 hardened build failed"
+              exit 1
+            fi
+            if [[ "$HAS_ARM64" == "true" && "$HARDENED_ARM64_RESULT" == "failure" ]]; then
+              echo "::error::arm64 hardened build failed"
+              exit 1
+            fi
+          fi
+          if [[ "$HARDEN_MODE" != "off" && "$SQUASH_RESULT" == "failure" ]]; then
+            echo "::error::hardened squash failed"
             exit 1
           fi
