@@ -71,7 +71,6 @@ jobs:
       container_tags: ${{ steps.prep.outputs.container_tags }}
       container_tags_hardened: ${{ steps.prep.outputs.container_tags_hardened }}
       build_args: ${{ steps.prep.outputs.build_args }}
-      build_args_hardened: ${{ steps.prep.outputs.build_args_hardened }}
       harden_mode: ${{ steps.prep.outputs.harden_mode }}
       has_arm64: ${{ steps.arch.outputs.has_arm64 }}
       has_amd64: ${{ steps.arch.outputs.has_amd64 }}
@@ -206,6 +205,9 @@ jobs:
           if [ -n "${INPUT_IMAGE_MODULES}" ]; then
             build_args="${build_args}${build_args:+$'\n'}IMAGE_MODULES=${INPUT_IMAGE_MODULES}"
           fi
+          if [ -n "${GITHUB_SHA:-}" ]; then
+            build_args="${build_args}${build_args:+$'\n'}GIT_SHA=${GITHUB_SHA}"
+          fi
           # Use delimiter for multiline output
           echo "build_args<<BUILDARGS_EOF" >> $GITHUB_OUTPUT
           echo "$build_args" >> $GITHUB_OUTPUT
@@ -218,28 +220,13 @@ jobs:
           echo "harden_mode=${HARDEN_MODE}" >> $GITHUB_OUTPUT
 
           container_tags_hardened=""
-          build_args_hardened=""
-          if [ "${HARDEN_MODE}" = "true" ]; then
-            build_args="${build_args}${build_args:+$'\n'}HARDEN=true"
-            echo "build_args<<BUILDARGS_EOF" >> $GITHUB_OUTPUT
-            echo "$build_args" >> $GITHUB_OUTPUT
-            echo "BUILDARGS_EOF" >> $GITHUB_OUTPUT
-          elif [ "${HARDEN_MODE}" = "both" ]; then
+          if [ "${HARDEN_MODE}" = "both" ]; then
             container_tags_hardened="$(echo "${final_tags}" | tr ',' '\n' | sed 's/$/-hardened/' | paste -sd, -)"
-            build_args_hardened="${build_args}${build_args:+$'\n'}HARDEN=true"
           elif [ "${HARDEN_MODE}" = "hardened-default" ]; then
             # Hardened takes bare tags; regular gets -prime suffix.
             container_tags_hardened="$(echo "${final_tags}" | tr ',' '\n' | sed 's/$/-prime/' | paste -sd, -)"
-            build_args_hardened="${build_args}"
-            build_args="${build_args}${build_args:+$'\n'}HARDEN=true"
-            echo "build_args<<BUILDARGS_EOF" >> $GITHUB_OUTPUT
-            echo "$build_args" >> $GITHUB_OUTPUT
-            echo "BUILDARGS_EOF" >> $GITHUB_OUTPUT
           fi
           echo "container_tags_hardened=${container_tags_hardened}" >> $GITHUB_OUTPUT
-          echo "build_args_hardened<<BUILDARGS_HARDENED_EOF" >> $GITHUB_OUTPUT
-          echo "${build_args_hardened}" >> $GITHUB_OUTPUT
-          echo "BUILDARGS_HARDENED_EOF" >> $GITHUB_OUTPUT
 
       - name: Label Containerfile
         run: |

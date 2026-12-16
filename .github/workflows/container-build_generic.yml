@@ -427,6 +427,9 @@ jobs:
           if [ -n "${INPUT_BUILD_ARGS}" ]; then
             build_args="${build_args}${build_args:+$'\n'}${INPUT_BUILD_ARGS}"
           fi
+          if [ -n "${GITHUB_SHA:-}" ]; then
+            build_args="${build_args}${build_args:+$'\n'}GIT_SHA=${GITHUB_SHA}"
+          fi
           # Use delimiter for multiline output
           echo "build_args<<BUILDARGS_EOF" >> $GITHUB_OUTPUT
           echo "$build_args" >> $GITHUB_OUTPUT
