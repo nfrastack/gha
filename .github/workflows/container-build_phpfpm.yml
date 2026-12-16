@@ -84,7 +84,7 @@ on:
         required: false
         type: string
         default: "false"
-        description: "Hardened image'
+        description: "Hardened image handling: 'false' (default), 'true' (overwrite tags), 'both' (normal tags plus '-hardened' tags)."
       base_image_version:
         required: false
         type: string

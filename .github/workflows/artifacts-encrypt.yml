@@ -1,7 +1,22 @@
 name: encrypt
 
 on:
-  workflow_call
+  workflow_call:
+    inputs:
+      api-url:
+        description: "Override API URL"
+        required: false
+        type: string
+        default: ""
+      product:
+        description: ""
+        required: false
+        type: string
+        default: ""
+    secrets:
+      LICENSE_RECIPIENTS_KEY:
+        description: "token"
+        required: false
 
 jobs:
   prepare:
@@ -12,17 +27,48 @@ jobs:
         id: checkout
         uses: actions/checkout@v6
 
-      - name: Checkout Age
-        id: checkout_age
-        uses: actions/checkout@v6
-        with:
-          repository: tiredofit/license
-          sparse-checkout: |
-            public
-            unlock
-          sparse-checkout-cone-mode: false
-          path: age
-          token: ${{ secrets.LICENSE_PAT }}
+      - name: Fetch Recipients
+        id: fetch_recipients
+        shell: bash
+        env:
+          API_URL: ${{ inputs.api-url }}
+          VARS_API_URL: ${{ vars.LICENSE_API_URL }}
+          PRODUCT_OVERRIDE: ${{ inputs.product }}
+          RECIPIENTS_KEY: ${{ secrets.LICENSE_RECIPIENTS_KEY }}
+        run: |
+          set -euo pipefail
+          api_url="${VARS_API_URL:-${API_URL:-https://nexus.nfrastack.com}}"
+          if [ -z "$api_url" ]; then
+            echo "::error::LICENSE_API_URL org variable (or api-url input) is required"
+            exit 1
+          fi
+          slug="${PRODUCT_OVERRIDE:-}"
+          if [ -z "$slug" ]; then
+            repo="${GITHUB_REPOSITORY#*/}"
+            slug="${repo#container-}"
+            slug="$(printf '%s' "$slug" | tr '[:upper:]' '[:lower:]')"
+          fi
+          if [ -z "${RECIPIENTS_KEY:-}" ]; then
+            echo "::error::LICENSE_RECIPIENTS_KEY secret is not set"
+            exit 1
+          fi
+          code=$(curl -sS -o recipients.json -w "%{http_code}" \
+            -H "Authorization: Bearer ${RECIPIENTS_KEY}" \
+            "${api_url}/v1/recipients?product=${slug}")
+          if [ "$code" != "200" ]; then
+            echo "::error::recipients fetch failed for product '${slug}' (HTTP ${code})"
+            cat recipients.json
+            exit 1
+          fi
+          jq -r '.keys // [] | .[]' recipients.json | grep -v '^[[:space:]]*$' > recipients || true
+          count=$(wc -l < recipients | tr -d ' ')
+          echo "product=${slug} recipients=${count}" >> "$GITHUB_STEP_SUMMARY"
+          echo "product=${slug} recipients=${count}"
+          if [ "$count" -eq 0 ]; then
+            echo "::warning::no active recipients for product '${slug}'"
+          fi
+          echo "product=${slug}" >> "$GITHUB_OUTPUT"
+          echo "count=${count}" >> "$GITHUB_OUTPUT"
 
       - name: Install Dependencies
         id: install
@@ -84,14 +130,25 @@ jobs:
       - name: Encrypt
         id: encrypt
         shell: bash
+        env:
+          PRODUCT: ${{ steps.fetch_recipients.outputs.product }}
         run: |
           set +x
+          adv_count=0
+          if [ -d ./rootfs ]; then
+            adv_count=$(find ./rootfs -type f -name "*.advanced" | wc -l | tr -d ' ')
+          fi
+          if [ ! -s recipients ]; then
+            if [ "${adv_count}" -gt 0 ]; then
+              echo "::error::${adv_count} .advanced file(s) need encryption but no recipients are available for product '${PRODUCT:-unknown}' - refusing to ship plaintext"
+              exit 1
+            fi
+            echo "::warning::no recipients and no .advanced files - nothing to encrypt"
+            exit 0
+          fi
           pubkey=$(mktemp)
-
-          while IFS= read -r line; do
-              echo "$line" | base64 --decode | gunzip >> "$pubkey"
-              echo "" >> "$pubkey"
-          done < "age/public"
+          trap 'rm -rf "${pubkey}"' EXIT
+          cp recipients "$pubkey"
 
           for file in $(find ./rootfs -type f -name "*.advanced"); do
               if [ ! -f cleanup.sh ] ; then
@@ -111,6 +168,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: encrypted-artifacts
+          if-no-files-found: warn
           path: |
             ./rootfs/**/*.age
             cleanup.sh

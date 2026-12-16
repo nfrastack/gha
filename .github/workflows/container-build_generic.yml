@@ -580,7 +580,7 @@ jobs:
           build-args: ${{ needs.prepare.outputs.build_args }}
 
   build-amd64-hardened:
-    name: "build-amd64-hardened (${{ inputs.php_version && format('php{0} ', inputs.php_version) || '' }}${{ inputs.distro }}${{ inputs.distro_variant && format('_{0}', inputs.distro_variant) || '' }})"
+    name: "build-amd64-hardened"
     runs-on: ubuntu-latest
     needs: prepare
     if: needs.prepare.outputs.harden_mode == 'both' && needs.prepare.outputs.has_amd64 == 'true' && github.event_name != 'pull_request'
@@ -626,7 +626,7 @@ jobs:
           build-args: ${{ needs.prepare.outputs.build_args_hardened }}
 
   build-arm64-hardened:
-    name: "build-arm64-hardened (${{ inputs.php_version && format('php{0} ', inputs.php_version) || '' }}${{ inputs.distro }}${{ inputs.distro_variant && format('_{0}', inputs.distro_variant) || '' }})"
+    name: "build-arm64-hardened"
     runs-on: ubuntu-24.04-arm
     needs: prepare
     if: needs.prepare.outputs.harden_mode == 'both' && needs.prepare.outputs.has_arm64 == 'true' && github.event_name != 'pull_request'
@@ -672,7 +672,7 @@ jobs:
           build-args: ${{ needs.prepare.outputs.build_args_hardened }}
 
   squash:
-    name: "squash hardened (${{ inputs.php_version && format('php{0} ', inputs.php_version) || '' }}${{ inputs.distro }}${{ inputs.distro_variant && format('_{0}', inputs.distro_variant) || '' }})"
+    name: "squash hardened"
     runs-on: ubuntu-latest
     needs: [prepare, build-amd64, build-arm64, build-amd64-hardened, build-arm64-hardened]
     if: always() && github.event_name != 'pull_request' && needs.prepare.outputs.harden_mode != 'off' && needs.prepare.outputs.harden_mode != ''
