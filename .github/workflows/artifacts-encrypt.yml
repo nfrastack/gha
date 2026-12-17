@@ -27,6 +27,29 @@ jobs:
         id: checkout
         uses: actions/checkout@v6
 
+      - name: Checkout Feature Schema
+        id: feature_schema_checkout
+        uses: actions/checkout@v6
+        continue-on-error: true
+        with:
+          repository: tiredofit/license
+          token: ${{ secrets.LICENSE_PAT }}
+          sparse-checkout: features.yaml
+          sparse-checkout-cone-mode: false
+          path: .license
+
+      - name: Stage Feature Schema
+        id: feature_schema
+        shell: bash
+        run: |
+          if [ -f .license/features.yaml ]; then
+            mkdir -p features
+            cp .license/features.yaml features/features.yaml
+            echo "feature schema staged from license repo"
+          else
+            echo "::warning::license repo feature schema unavailable - using the nfx default"
+          fi
+
       - name: Fetch Recipients
         id: fetch_recipients
         shell: bash
@@ -172,3 +195,4 @@ jobs:
           path: |
             ./rootfs/**/*.age
             cleanup.sh
+            features/features.yaml
