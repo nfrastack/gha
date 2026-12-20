@@ -57,7 +57,7 @@ on:
         required: false
         type: string
         default: "false"
-        description: "'false', 'true' (hardened only, bare tags), 'both' (regular bare + '-hardened'), 'hardened-default' (hardened bare + '-prime')."
+        description: "'false', 'true' (hardened only, bare tags), 'both' (regular bare + '-hardened'), 'hardened-default' (hardened bare + '-standard')."
       base_image_version:
         required: false
         type: string
@@ -214,7 +214,7 @@ jobs:
           echo "BUILDARGS_EOF" >> $GITHUB_OUTPUT
 
           # HARDEN modes: false / true (hardened takes bare tags) /
-          # both (regular bare + -hardened) / hardened-default (hardened bare + -prime).
+          # both (regular bare + -hardened) / hardened-default (hardened bare + -standard).
           HARDEN_MODE="$(echo "${INPUT_HARDEN:-false}" | tr '[:upper:]' '[:lower:]')"
           case "${HARDEN_MODE}" in true|both|hardened-default) ;; *) HARDEN_MODE="off" ;; esac
           echo "harden_mode=${HARDEN_MODE}" >> $GITHUB_OUTPUT
@@ -223,8 +223,8 @@ jobs:
           if [ "${HARDEN_MODE}" = "both" ]; then
             container_tags_hardened="$(echo "${final_tags}" | tr ',' '\n' | sed 's/$/-hardened/' | paste -sd, -)"
           elif [ "${HARDEN_MODE}" = "hardened-default" ]; then
-            # Hardened takes bare tags; regular gets -prime suffix.
-            container_tags_hardened="$(echo "${final_tags}" | tr ',' '\n' | sed 's/$/-prime/' | paste -sd, -)"
+            # Hardened takes bare tags; regular gets -standard suffix.
+            container_tags_hardened="$(echo "${final_tags}" | tr ',' '\n' | sed 's/$/-standard/' | paste -sd, -)"
           fi
           echo "container_tags_hardened=${container_tags_hardened}" >> $GITHUB_OUTPUT
 
@@ -526,7 +526,7 @@ jobs:
             docker buildx imagetools create -t "$tag" $sources
           done
 
-          # Hardened tags: for hardened-default the -prime tags describe the
+          # Hardened tags: for hardened-default the -standard tags describe the
           # regular (unhardened) content, otherwise they describe hardened content.
           # Either way the staging sources were already squashed by the squash job.
           if [ -n "${CONTAINER_TAGS_HARDENED:-}" ]; then

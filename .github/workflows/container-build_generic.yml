@@ -434,7 +434,7 @@ jobs:
           echo "$build_args" >> $GITHUB_OUTPUT
           echo "BUILDARGS_EOF" >> $GITHUB_OUTPUT
 
-          # HARDEN tri-state: false / true (hardened content takes the tags) / both (+ -hardened tags).
+          # HARDEN tri-state false / true  / both (+ -hardened tags).
           HARDEN_MODE="$(echo "${INPUT_HARDEN:-false}" | tr '[:upper:]' '[:lower:]')"
           case "${HARDEN_MODE}" in true|both) ;; *) HARDEN_MODE="off" ;; esac
           echo "harden_mode=${HARDEN_MODE}" >> $GITHUB_OUTPUT
