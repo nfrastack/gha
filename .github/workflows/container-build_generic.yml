@@ -793,8 +793,24 @@ jobs:
       - name: Cleanup staging tags
         if: always()
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STAGING_PREFIX: ${{ needs.prepare.outputs.staging_prefix }}
         run: |
-          echo "Staging tags (${STAGING_PREFIX}-amd64, ${STAGING_PREFIX}-arm64) can be cleaned up manually or via registry retention policies"
+          owner="$(echo "${GITHUB_REPOSITORY%%/*}" | tr '[:upper:]' '[:lower:]')"
+          pkg="$(echo "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')"
+          tags="${STAGING_PREFIX}-amd64 ${STAGING_PREFIX}-arm64 ${STAGING_PREFIX}-hardened-amd64 ${STAGING_PREFIX}-hardened-arm64"
+          versions="$(gh api --paginate "/orgs/${owner}/packages/container/${pkg}/versions" 2>/dev/null | jq -s 'add // []' 2>/dev/null || echo '[]')"
+          for tag in $tags; do
+            vid="$(echo "${versions}" | jq -r --arg t "${tag}" '.[] | select(.metadata.container.tags == [$t]) | .id' 2>/dev/null | head -n 1)"
+            if [ -n "${vid}" ] && [ "${vid}" != "null" ]; then
+              if gh api -X DELETE "/orgs/${owner}/packages/container/${pkg}/versions/${vid}" >/dev/null 2>&1; then
+                echo "Deleted staging tag ${tag} (version ${vid})"
+              else
+                echo "Could not delete staging tag ${tag} (version ${vid}) - leaving it"
+              fi
+            fi
+          done
 
   summary:
     name: "summary (${{ inputs.php_version && format('php{0} ', inputs.php_version) || '' }}${{ inputs.distro }}${{ inputs.distro_variant && format('_{0}', inputs.distro_variant) || '' }})"
@@ -816,7 +832,6 @@ jobs:
           HAS_AMD64: ${{ needs.prepare.outputs.has_amd64 }}
           HAS_ARM64: ${{ needs.prepare.outputs.has_arm64 }}
         run: |
-          # Status emoji helper
           status_icon() {
             case "$1" in
               success) echo "pass" ;;
@@ -886,7 +901,6 @@ jobs:
             fi
           } >> $GITHUB_STEP_SUMMARY
 
-          # Emit error annotations for failures
           if [[ "$AMD64_RESULT" != "success" && "$HAS_AMD64" == "true" ]]; then
             echo "::error::amd64 build failed (status: ${AMD64_RESULT})"
           fi
@@ -897,13 +911,10 @@ jobs:
             echo "::error::Manifest creation failed (status: ${MANIFEST_RESULT})"
           fi
 
-          # Fail the summary job if any required build failed
           if [[ "$AMD64_RESULT" == "failure" || "$ARM64_RESULT" == "failure" || "$MANIFEST_RESULT" == "failure" ]]; then
             exit 1
           fi
 
-          # Hardened builds are required when hardening is on: a failed
-          # hardened/squash step must not silently drop the hardened tags.
           if [[ "$HARDEN_MODE" != "off" && "$HARDEN_MODE" != "" ]]; then
             if [[ "$HAS_AMD64" == "true" && "$HARDENED_AMD64_RESULT" == "failure" ]]; then
               echo "::error::amd64 hardening failed"
