@@ -122,6 +122,11 @@ on:
         type: string
         default: "false"
         description: "Hardened image handling: 'false' (default), 'true' (overwrite tags), 'both' (normal tags plus '-hardened' tags)."
+      harden_level:
+        required: false
+        type: string
+        default: "default"
+        description: "What hardening removes: default (apk, sh/ash links, bash locked), ultra (also removes bash and locks busybox - breaks non-root apps using busybox utilities), minimal (keeps shells)."
       build_args:
         required: false
         type: string
@@ -204,6 +209,7 @@ jobs:
           INPUT_PUSH_GHCR: ${{ inputs.push_ghcr }}
           INPUT_BUILD_ARGS: ${{ inputs.build_args }}
           INPUT_HARDEN: ${{ inputs.harden }}
+          INPUT_HARDEN_LEVEL: ${{ inputs.harden_level }}
           INPUT_BASE_IMAGE_VERSION: ${{ inputs.base_image_version }}
           INPUT_BASE_IMAGE_DIGEST: ${{ inputs.base_image_digest }}
           INPUT_BASE_IMAGE_PHP_PREFIX: ${{ inputs.base_image_php_prefix }}
@@ -524,10 +530,15 @@ jobs:
       - name: Write harden Containerfile
         if: needs.prepare.outputs.harden_mode != 'off' && needs.prepare.outputs.harden_mode != ''
         run: |
-          cat > Containerfile.harden <<'EOF'
+          case "${INPUT_HARDEN_LEVEL:-default}" in
+            ultra) HARDEN_RUN="CONTAINER_HARDEN_LOCK_BUSYBOX=true nfx container harden --rm bin/bash,bin/sh,bin/ash" ;;
+            minimal) HARDEN_RUN="nfx container harden --keep-shells" ;;
+            *) HARDEN_RUN="nfx container harden" ;;
+          esac
+          cat > Containerfile.harden <<EOF
           ARG STAGING_IMAGE
-          FROM ${STAGING_IMAGE}
-          RUN nfx container harden
+          FROM \${STAGING_IMAGE}
+          RUN ${HARDEN_RUN}
           EOF
 
       - name: Harden image (amd64)
