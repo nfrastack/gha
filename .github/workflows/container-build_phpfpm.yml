@@ -251,16 +251,13 @@ jobs:
           final_tags=$(echo "$final_tags" | sed 's/^,*//;s/,,*/,/g;s/,$//')
           echo "container_tags=$final_tags" >> $GITHUB_OUTPUT
 
-          # Build-args — BASE_IMAGE includes the full tag
-          # Containerfile just does FROM ${BASE_IMAGE}
-          # If base_image_version is set, prepend it: version-distro_variant
           base_tag=""
           if [ -n "${INPUT_BASE_IMAGE_VERSION:-}" ]; then
             base_tag="${INPUT_BASE_IMAGE_VERSION}"
           fi
           base_tag="${base_tag:+${base_tag}-}${INPUT_DISTRO,,}_${INPUT_DISTRO_VARIANT,,}"
           if [ -n "$IMAGE_VARIANT" ]; then
-            base_tag="${base_tag}_${IMAGE_VARIANT,,}"
+            base_tag="${base_tag}_core"
           fi
           build_args=""
           if [ -n "${INPUT_BASE_IMAGE_DIGEST:-}" ]; then
